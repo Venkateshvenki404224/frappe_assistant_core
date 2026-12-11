@@ -18,6 +18,8 @@ from typing import Any, Dict, List
 
 import frappe
 
+from frappe_assistant_core.core.security_config import filter_sensitive_fields, get_user_primary_role
+
 
 class ToolRegistry:
     """Registry for assistant tools"""
@@ -110,7 +112,8 @@ class ToolRegistry:
         """Retrieve a specific document"""
         try:
             doc = frappe.get_doc(doctype, name)
-            return {"success": True, "data": doc.as_dict()}
+            user_role = get_user_primary_role(frappe.session.user)
+            return {"success": True, "data": filter_sensitive_fields(doc.as_dict(), doctype, user_role)}
         except frappe.DoesNotExistError:
             return {"success": False, "error": f"Document '{name}' not found"}
         except Exception as e:

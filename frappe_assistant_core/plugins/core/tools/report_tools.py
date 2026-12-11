@@ -15,10 +15,22 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import json
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import frappe
 from frappe import _
+
+from frappe_assistant_core.core.sensitive_fields import (
+    RESTRICTED_VALUE,
+    get_declared_sensitive_fields,
+    get_hook_sensitive_fields,
+)
+
+# Hook through which an app lists the reports the assistant may run although they could
+# return fields declared in `assistant_sensitive_fields`: ["Report Name", ...]
+SENSITIVE_REPORTS_ALLOWED_HOOK = "assistant_sensitive_reports_allowed"
+# Report types whose query or script is written on the site and reads any table
+SITE_WRITTEN_REPORT_TYPES = ("Query Report", "Script Report")
 
 
 class ReportTools:
@@ -53,6 +65,10 @@ class ReportTools:
 
             # Get report document
             report_doc = frappe.get_doc("Report", report_name)
+
+            sensitive_report_refusal = ReportTools.get_sensitive_report_refusal(report_doc)
+            if sensitive_report_refusal:
+                return {"success": False, "error": sensitive_report_refusal}
 
             # Validate filters before execution
             validation_result = ReportTools._validate_filters(filters or {}, report_doc)
@@ -94,6 +110,7 @@ class ReportTools:
                 # Convert frappe._dict objects to plain Python dicts for pandas compatibility
                 # This prevents "invalid __array_struct__" errors when using with pandas
                 data = [dict(row) if isinstance(row, dict) else row for row in raw_data]
+                data = ReportTools.mask_sensitive_columns(data, columns, report_doc.ref_doctype)
 
                 # Determine which filters were auto-injected
                 auto_added = {k: v for k, v in final_filters.items() if k not in user_filter_keys}
@@ -134,6 +151,96 @@ class ReportTools:
         except Exception as e:
             frappe.log_error(f"assistant Execute Report Error: {str(e)}")
             return {"success": False, "error": str(e)}
+
+    @staticmethod
+    def get_sensitive_report_refusal(report_doc: Any) -> Optional[str]:
+        """
+        Explain why a report cannot run while fields are hidden from the assistant.
+
+        A report builds its own columns, so a field declared in the `assistant_sensitive_fields`
+        hook can come back under any name and masking by fieldname cannot be relied on. A
+        report whose reference DocType has such a field is refused, and so is every custom
+        Query or Script Report once anything is declared: its reference DocType says nothing
+        about the tables it reads. Either runs only if an app lists it in the
+        `assistant_sensitive_reports_allowed` hook.
+
+        Args:
+            report_doc: The Report document
+
+        Returns:
+            The refusal message, or None when the report may run
+        """
+        declared = get_declared_sensitive_fields()
+        if not declared or report_doc.name in frappe.get_hooks(SENSITIVE_REPORTS_ALLOWED_HOOK):
+            return None
+        if get_hook_sensitive_fields(report_doc.ref_doctype, declared):
+            reason = f"{report_doc.ref_doctype} has fields hidden from the assistant"
+        elif report_doc.is_standard == "No" and report_doc.report_type in SITE_WRITTEN_REPORT_TYPES:
+            reason = f"a custom {report_doc.report_type} can read fields hidden from the assistant"
+        else:
+            return None
+        return (
+            f"Report '{report_doc.name}' is not available to the assistant: {reason}, and a "
+            f"report can return them under any column name. An app can allow this report "
+            f"through the `{SENSITIVE_REPORTS_ALLOWED_HOOK}` hook."
+        )
+
+    @staticmethod
+    def mask_sensitive_columns(data: List[Any], columns: List[Any], ref_doctype: str) -> List[Any]:
+        """
+        Mask the report columns that apps declared in the `assistant_sensitive_fields` hook.
+
+        A column is matched by its fieldname against the declarations for the report's
+        reference DocType and for every DocType ("*").
+
+        Args:
+            data: Report rows, as dicts keyed by fieldname or as lists in column order
+            columns: Report columns, as dicts or "Label:Fieldtype:Width" strings
+            ref_doctype: The report's reference DocType
+
+        Returns:
+            The rows with the values of the declared columns masked
+        """
+        # Report columns carry scrubbed fieldnames, so the declarations are compared in that form
+        sensitive_fields = {frappe.scrub(fieldname) for fieldname in get_hook_sensitive_fields(ref_doctype)}
+        if not sensitive_fields:
+            return data
+
+        sensitive_positions = {
+            position
+            for position, column in enumerate(columns)
+            if ReportTools.get_column_fieldname(column) in sensitive_fields
+        }
+
+        # A dict row can carry more keys than the report has columns, so its own keys are matched
+        row_fieldnames = {fieldname for row in data if isinstance(row, dict) for fieldname in row}
+        sensitive_row_fieldnames = {
+            fieldname for fieldname in row_fieldnames if frappe.scrub(str(fieldname)) in sensitive_fields
+        }
+        if not sensitive_positions and not sensitive_row_fieldnames:
+            return data
+
+        masked_data = []
+        for row in data:
+            if isinstance(row, dict):
+                row = {
+                    fieldname: RESTRICTED_VALUE if fieldname in sensitive_row_fieldnames else value
+                    for fieldname, value in row.items()
+                }
+            elif isinstance(row, (list, tuple)):
+                row = [
+                    RESTRICTED_VALUE if position in sensitive_positions else value
+                    for position, value in enumerate(row)
+                ]
+            masked_data.append(row)
+        return masked_data
+
+    @staticmethod
+    def get_column_fieldname(column: Any) -> str:
+        """Get the fieldname of a report column given as a dict or a "Label:Fieldtype:Width" string."""
+        if isinstance(column, dict):
+            return frappe.scrub(column.get("fieldname") or column.get("label") or "")
+        return frappe.scrub(str(column).split(":")[0])
 
     @staticmethod
     def list_reports(module: str = None, report_type: str = None) -> Dict[str, Any]:
@@ -182,7 +289,14 @@ class ReportTools:
             report_doc = frappe.get_doc("Report", report_name)
             columns = []
 
-            if report_doc.report_type == "Query Report":
+            if ReportTools.get_sensitive_report_refusal(report_doc):
+                # Learning the columns of a Query Report means running its query, which a
+                # report generate_report refuses must not have; its stored columns are safe.
+                columns = [
+                    {"label": column.label, "fieldname": column.fieldname, "fieldtype": column.fieldtype}
+                    for column in report_doc.columns
+                ]
+            elif report_doc.report_type == "Query Report":
                 # Try to get columns from query execution with minimal filters
                 try:
                     # Try with empty filters first

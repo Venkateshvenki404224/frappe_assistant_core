@@ -19,12 +19,26 @@ Document Update Tool for Core Plugin.
 Updates existing Frappe documents.
 """
 
-from typing import Any, Dict, List, Optional, Set
+from typing import AbstractSet, Any, Dict, List, Optional, Set
 
 import frappe
 from frappe import _
 
 from frappe_assistant_core.core.base_tool import BaseTool
+from frappe_assistant_core.core.payload_keys import (
+    get_attribute_keys_refusal,
+    get_doctype_key_refusal,
+    remove_doctype_key,
+)
+from frappe_assistant_core.core.sensitive_fields import (
+    get_hook_sensitive_fields,
+    get_hook_sensitive_fields_in_data,
+    get_withheld_error,
+    holds_hook_sensitive_value,
+)
+
+# The columns that say which document and table a child row belongs to
+ROW_ATTACHMENT_KEYS = frozenset(("parent", "parentfield", "parenttype", "doctype"))
 
 
 def _restricted_fields_for_doctype(doctype: str, user_role: str) -> Set[str]:
@@ -42,6 +56,87 @@ def _restricted_fields_for_doctype(doctype: str, user_role: str) -> Set[str]:
             restricted.update(doctype_admin_fields)
 
     return restricted
+
+
+def get_hidden_row_values_refusal(
+    doc: Any, field: str, child_doctype: str, rows: Any
+) -> Optional[Dict[str, Any]]:
+    """Refuse a child-table update that would drop values the assistant cannot see.
+
+    Replace mode clears the table and `_delete` removes a row. Where the child DocType has
+    fields declared in the `assistant_sensitive_fields` hook and an affected row holds a
+    value in one of them, that value would be lost without the caller ever having seen it.
+
+    Returns None when nothing hidden is lost, or a structured error dict.
+    """
+    hidden_fields = get_hook_sensitive_fields(child_doctype)
+    if not hidden_fields or not isinstance(rows, list):
+        return None
+
+    rows_with_hidden_values = get_rows_with_hidden_values(doc, field, hidden_fields)
+    input_rows = [row for row in rows if isinstance(row, dict)]
+    if not any(row.get("name") for row in input_rows):
+        return get_lost_rows_refusal(field, "replace the rows of", rows_with_hidden_values)
+
+    deleted_rows = get_deleted_row_names(input_rows) & rows_with_hidden_values
+    return get_moved_row_refusal(field, input_rows) or get_lost_rows_refusal(
+        field, f"delete row {', '.join(sorted(deleted_rows))} of", deleted_rows
+    )
+
+
+def get_rows_with_hidden_values(doc: Any, field: str, hidden_fields: AbstractSet[str]) -> Set[str]:
+    """Name the existing rows of a child table that hold a value in a hidden field."""
+    # An autoincrement row name is an integer, which a caller may send as text
+    return {
+        str(existing_row.name)
+        for existing_row in doc.get(field) or []
+        if holds_hook_sensitive_value(existing_row, hidden_fields)
+    }
+
+
+def get_deleted_row_names(input_rows: List[Dict[str, Any]]) -> Set[str]:
+    """Name the rows a patch-mode update marks with `_delete`."""
+    return {str(row["name"]) for row in input_rows if row.get("_delete") and row.get("name")}
+
+
+def get_lost_rows_refusal(field: str, action: str, lost_rows: Set[str]) -> Optional[Dict[str, Any]]:
+    """Refuse an update that drops rows holding hidden values; None when it drops none."""
+    if not lost_rows:
+        return None
+    return {
+        "success": False,
+        "error": (
+            f"Cannot {action} child table '{field}': existing rows hold values hidden from the "
+            f"assistant, which would be lost. Edit rows by name instead: pass each row with its "
+            f"'name' and only the fields to change. Nothing was saved."
+        ),
+        "error_type": "hidden_child_values",
+        "field": field,
+    }
+
+
+def get_moved_row_refusal(field: str, input_rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Refuse rows that say where they are attached, in a child table with hidden fields.
+
+    A row's parent, parentfield, parenttype and doctype are written like any other value,
+    so a patch carrying them moves the row, hidden values included, to another document
+    or table.
+
+    Returns None when no row carries such a key, or a structured error dict.
+    """
+    attachment_keys = sorted({key for row in input_rows for key in row if key in ROW_ATTACHMENT_KEYS})
+    if not attachment_keys:
+        return None
+    return {
+        "success": False,
+        "error": (
+            f"Cannot set {', '.join(attachment_keys)} on rows of child table '{field}': its rows "
+            f"hold fields hidden from the assistant and cannot be moved. Pass each row with its "
+            f"'name' and only the fields to change. Nothing was saved."
+        ),
+        "error_type": "hidden_child_values",
+        "field": field,
+    }
 
 
 def _apply_child_table_update(
@@ -284,6 +379,8 @@ class DocumentUpdate(BaseTool):
             return validation_result
 
         user_role = validation_result["role"]
+        doc = None
+        held_hidden_value = False
 
         try:
             # Check if document exists
@@ -293,6 +390,7 @@ class DocumentUpdate(BaseTool):
 
             # Get document
             doc = frappe.get_doc(doctype, name)
+            held_hidden_value = holds_hook_sensitive_value(doc)
 
             # Enhanced document state validation
             current_docstatus = getattr(doc, "docstatus", 0)
@@ -308,6 +406,26 @@ class DocumentUpdate(BaseTool):
                     "suggestion": "Use document_get to view the cancelled document, or create a new document if needed.",
                 }
                 return result
+
+            doctype_key_refusal = get_doctype_key_refusal(doctype, data)
+            if doctype_key_refusal:
+                return doctype_key_refusal
+            data = remove_doctype_key(data)
+
+            # Fields an app declared in the assistant_sensitive_fields hook are read-only for every role.
+            hook_sensitive_fields = get_hook_sensitive_fields_in_data(doctype, data)
+            if hook_sensitive_fields:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Cannot update fields hidden from the assistant: "
+                        f"{', '.join(hook_sensitive_fields)}. Nothing was saved."
+                    ),
+                }
+
+            attribute_keys_refusal = get_attribute_keys_refusal(doctype, data)
+            if attribute_keys_refusal:
+                return attribute_keys_refusal
 
             # Resolve restricted fields for the parent doctype.
             parent_restricted = _restricted_fields_for_doctype(doctype, user_role)
@@ -335,9 +453,11 @@ class DocumentUpdate(BaseTool):
                 if field in table_fields:
                     child_doctype = table_fields[field]
                     child_restricted = _restricted_fields_for_doctype(child_doctype, user_role)
-                    err = _apply_child_table_update(doc, field, child_doctype, value, child_restricted)
-                    if err is not None:
-                        return err
+                    child_table_refusal = get_hidden_row_values_refusal(
+                        doc, field, child_doctype, value
+                    ) or _apply_child_table_update(doc, field, child_doctype, value, child_restricted)
+                    if child_table_refusal is not None:
+                        return child_table_refusal
                 else:
                     setattr(doc, field, value)
 
@@ -393,11 +513,13 @@ class DocumentUpdate(BaseTool):
             return result
 
         except Exception as e:
+            error_message = get_withheld_error(doc, e, held_hidden_value) or str(e)
             frappe.log_error(
-                title=_("Document Update Error"), message=f"Error updating {doctype} '{name}': {str(e)}"
+                title=_("Document Update Error"),
+                message=f"Error updating {doctype} '{name}': {error_message}",
             )
 
-            result = {"success": False, "error": str(e), "doctype": doctype, "name": name}
+            result = {"success": False, "error": error_message, "doctype": doctype, "name": name}
 
             # Log failed update
             return result

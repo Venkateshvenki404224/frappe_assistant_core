@@ -20,6 +20,8 @@ from typing import Any, Dict, List
 import frappe
 from frappe import _
 
+from frappe_assistant_core.core.security_config import filter_sensitive_fields, get_user_primary_role
+
 
 class DocumentTools:
     """assistant tools for Frappe document operations"""
@@ -187,7 +189,9 @@ class DocumentTools:
                 return {"success": False, "error": f"No read permission for {doctype} {name}"}
 
             doc = frappe.get_doc(doctype, name)
-            return {"success": True, "doctype": doctype, "name": name, "data": doc.as_dict()}
+            user_role = get_user_primary_role(frappe.session.user)
+            data = filter_sensitive_fields(doc.as_dict(), doctype, user_role)
+            return {"success": True, "doctype": doctype, "name": name, "data": data}
 
         except Exception as e:
             frappe.log_error(f"assistant Get Document Error: {str(e)}")

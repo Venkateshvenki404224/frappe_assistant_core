@@ -19,12 +19,81 @@ Document Creation Tool for Core Plugin.
 Creates new Frappe documents with validation and permissions.
 """
 
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import frappe
 from frappe import _
 
 from frappe_assistant_core.core.base_tool import BaseTool
+from frappe_assistant_core.core.payload_keys import (
+    get_attribute_keys_refusal,
+    get_doctype_key_refusal,
+    remove_doctype_key,
+)
+from frappe_assistant_core.core.sensitive_fields import (
+    get_declared_sensitive_fields,
+    get_hook_sensitive_fields,
+    get_hook_sensitive_fields_in_data,
+    get_table_field_doctypes,
+    get_withheld_error,
+    holds_hook_sensitive_value,
+)
+
+
+def get_overridden_row_values(
+    doc: Any, table_fields: Dict[str, str], input_child_values: Dict[str, List[Dict[str, Any]]]
+) -> List[Dict[str, Any]]:
+    """List the child-row field values that were saved differently from the payload."""
+    warnings = []
+    for table_fieldname, input_rows in input_child_values.items():
+        child_meta = frappe.get_meta(table_fields[table_fieldname])
+        hidden_fields = get_hook_sensitive_fields(child_meta.name)
+        saved_rows = doc.get(table_fieldname) or []
+        for row_index, (input_row, saved_row) in enumerate(zip(input_rows, saved_rows)):
+            for fieldname, requested_value in input_row.items():
+                # A key that is no field would read an attribute of the row object, and a
+                # hidden field's saved value must never be returned
+                if not child_meta.has_field(fieldname) or fieldname.casefold() in hidden_fields:
+                    continue
+                saved_value = saved_row.get(fieldname)
+                if saved_value is None or is_same_value(saved_value, requested_value):
+                    continue
+                warnings.append(
+                    {
+                        "child_table": table_fieldname,
+                        "row_idx": row_index,
+                        "field": fieldname,
+                        "requested": requested_value,
+                        "saved": str(saved_value),
+                        "reason": "Value was overridden by ERPNext validation logic",
+                    }
+                )
+    return warnings
+
+
+def is_same_value(saved_value: Any, requested_value: Any) -> bool:
+    """Whether two values are equal as text or as numbers (1 and 1.0, 100 and 100.0)."""
+    if str(saved_value) == str(requested_value):
+        return True
+    try:
+        return float(str(saved_value)) == float(str(requested_value))
+    except (ValueError, TypeError):
+        return False
+
+
+def get_missing_fieldnames(error: frappe.MandatoryError) -> List[str]:
+    """Read the fieldnames out of "[<doctype>, <name>]: <fieldname1>, <fieldname2>"."""
+    fieldnames = str(error).partition(": ")[2]
+    return [fieldname.strip() for fieldname in fieldnames.split(",") if fieldname.strip()]
+
+
+def get_visible_fieldnames(doctype: str, fieldnames: List[str]) -> List[str]:
+    """Drop the fieldnames declared hidden for the DocType or for the rows of its tables."""
+    declared = get_declared_sensitive_fields()
+    hidden_fields = set(get_hook_sensitive_fields(doctype, declared))
+    for child_doctype in get_table_field_doctypes(doctype).values():
+        hidden_fields.update(get_hook_sensitive_fields(child_doctype, declared))
+    return [fieldname for fieldname in fieldnames if fieldname.casefold() not in hidden_fields]
 
 
 class DocumentCreate(BaseTool):
@@ -94,8 +163,30 @@ class DocumentCreate(BaseTool):
             return validation_result
 
         user_role = validation_result["role"]
+        doc = None
+        held_hidden_value = False
 
         try:
+            doctype_key_refusal = get_doctype_key_refusal(doctype, data)
+            if doctype_key_refusal:
+                return doctype_key_refusal
+            data = remove_doctype_key(data)
+
+            # Fields an app declared in the assistant_sensitive_fields hook cannot be set by any role
+            hook_sensitive_fields = get_hook_sensitive_fields_in_data(doctype, data)
+            if hook_sensitive_fields:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Cannot set fields hidden from the assistant: "
+                        f"{', '.join(hook_sensitive_fields)}. Nothing was created."
+                    ),
+                }
+
+            attribute_keys_refusal = get_attribute_keys_refusal(doctype, data)
+            if attribute_keys_refusal:
+                return attribute_keys_refusal
+
             # Filter out sensitive fields that user shouldn't be able to set
             from frappe_assistant_core.core.security_config import ADMIN_ONLY_FIELDS, SENSITIVE_FIELDS
 
@@ -165,7 +256,9 @@ class DocumentCreate(BaseTool):
                     if isinstance(value, list):
                         for row_data in value:
                             if isinstance(row_data, dict):
-                                doc.append(field, row_data)
+                                # Frappe versions that honour a row's own `doctype` would build the row
+                                # as another child DocType, past the hidden-field check for this table.
+                                doc.append(field, remove_doctype_key(row_data))
                             else:
                                 raise ValueError(
                                     f"Child table '{field}' requires list of dictionaries, got: {type(row_data)}"
@@ -175,6 +268,9 @@ class DocumentCreate(BaseTool):
                 else:
                     # Handle regular fields
                     setattr(doc, field, value)
+
+            # Validation clears some rejected values (an invalid link) before the error quotes them
+            held_hidden_value = holds_hook_sensitive_value(doc)
 
             # Required-field checks are deferred to Frappe's own validation pipeline
             # via doc.insert()/doc.run_method("validate"). A pre-flight check here is
@@ -207,33 +303,7 @@ class DocumentCreate(BaseTool):
 
             # Save document
             doc.insert()
-            # Check for silently overridden field values
-            warnings = []
-            for field, input_rows in input_child_values.items():
-                saved_rows = doc.get(field) or []
-                for idx, input_row in enumerate(input_rows):
-                    if idx >= len(saved_rows):
-                        break
-                    saved_row = saved_rows[idx]
-                    for key, input_val in input_row.items():
-                        saved_val = getattr(saved_row, key, None)
-                        if saved_val is not None and str(saved_val) != str(input_val):
-                            # Skip numeric false positives (1 vs 1.0, 100 vs 100.0)
-                            try:
-                                if float(str(saved_val)) == float(str(input_val)):
-                                    continue
-                            except (ValueError, TypeError):
-                                pass
-                            warnings.append(
-                                {
-                                    "child_table": field,
-                                    "row_idx": idx,
-                                    "field": key,
-                                    "requested": input_val,
-                                    "saved": str(saved_val),
-                                    "reason": "Value was overridden by ERPNext validation logic",
-                                }
-                            )
+            warnings = get_overridden_row_values(doc, table_fields, input_child_values)
             # Initialize result with basic information
             result = {
                 "success": True,
@@ -254,8 +324,11 @@ class DocumentCreate(BaseTool):
                     result["docstatus"] = 1
                     result["message"] = f"{doctype} '{doc.name}' created and submitted successfully"
                 except Exception as e:
-                    result["message"] = f"{doctype} '{doc.name}' created as draft. Submit failed: {str(e)}"
-                    result["submit_error"] = str(e)
+                    submit_error = get_withheld_error(doc, e, held_hidden_value) or str(e)
+                    result["message"] = (
+                        f"{doctype} '{doc.name}' created as draft. Submit failed: {submit_error}"
+                    )
+                    result["submit_error"] = submit_error
             else:
                 result["message"] = f"{doctype} '{doc.name}' created successfully as draft"
 
@@ -291,21 +364,25 @@ class DocumentCreate(BaseTool):
             return result
 
         except frappe.MandatoryError as e:
+            missing = get_missing_fieldnames(e)
+            withheld_error = get_withheld_error(doc, e, held_hidden_value)
+            if withheld_error:
+                return {
+                    "success": False,
+                    "error": withheld_error,
+                    "doctype": doctype,
+                    "missing_fields": get_visible_fieldnames(doctype, missing),
+                }
+
             # Frappe raises MandatoryError after set_missing_values() has run, so the
             # missing fieldnames here are genuine — not the false positives we'd see
-            # from a pre-flight `reqd`-flag check on the raw input. Format:
-            #   "[<doctype>, <name>]: <fieldname1>, <fieldname2>, ..."
+            # from a pre-flight `reqd`-flag check on the raw input.
             # Don't bind `_` here — `_` is the translation function imported at
             # module scope. Any local `_ = ...` would shadow it for the entire
             # function body, raising UnboundLocalError at the later `_("...")`
             # call inside the generic-Exception branch on paths that route
             # through the function before reaching that local assignment.
             error_msg = str(e)
-            try:
-                fields_part = error_msg.partition(": ")[2]
-                missing = [f.strip() for f in fields_part.split(",") if f.strip()]
-            except Exception:
-                missing = []
 
             return {
                 "success": False,
@@ -326,11 +403,10 @@ class DocumentCreate(BaseTool):
                 ),
             }
         except Exception as e:
+            error_msg = get_withheld_error(doc, e, held_hidden_value) or str(e)
             frappe.log_error(
-                title=_("Document Creation Error"), message=f"Error creating {doctype}: {str(e)}"
+                title=_("Document Creation Error"), message=f"Error creating {doctype}: {error_msg}"
             )
-
-            error_msg = str(e)
 
             # Provide specific guidance based on error type
             result = {"success": False, "error": error_msg, "doctype": doctype}

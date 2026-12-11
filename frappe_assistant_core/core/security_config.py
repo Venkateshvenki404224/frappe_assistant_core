@@ -21,9 +21,15 @@ This module defines role-based access control, sensitive field filtering,
 and security policies following Frappe Framework standards.
 """
 
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 import frappe
+
+from frappe_assistant_core.core.sensitive_fields import (
+    RESTRICTED_VALUE,
+    DeclaredSensitiveFields,
+    mask_hook_sensitive_fields,
+)
 
 # Basic Core tools available to ALL users (document permissions will control access)
 BASIC_CORE_TOOLS = [
@@ -391,22 +397,32 @@ def get_allowed_tools(user_role: str) -> List[str]:
     return role_config["allowed_tools"]
 
 
-def filter_sensitive_fields(doc_dict: Dict[str, Any], doctype: str, user_role: str) -> Dict[str, Any]:
+def filter_sensitive_fields(
+    doc_dict: Dict[str, Any],
+    doctype: str,
+    user_role: str,
+    declared_sensitive_fields: Optional[DeclaredSensitiveFields] = None,
+) -> Dict[str, Any]:
     """
     Filter out sensitive fields from document data based on user role.
+
+    Fields declared in the `assistant_sensitive_fields` hook are masked for every role,
+    System Manager included.
 
     Args:
         doc_dict: Document data as dictionary
         doctype: DocType name
         user_role: User role name
+        declared_sensitive_fields: Result of get_declared_sensitive_fields(), for callers
+            that filter many documents and read the hook once
 
     Returns:
-        Filtered document dictionary
+        Filtered copy of the document dictionary
     """
-    if user_role == "System Manager":
-        return doc_dict  # System Manager can see all fields
+    filtered_doc = mask_hook_sensitive_fields(doc_dict, doctype, declared_sensitive_fields)
 
-    filtered_doc = doc_dict.copy()
+    if user_role == "System Manager":
+        return filtered_doc  # System Manager can see all fields no app declared sensitive
 
     # Get sensitive fields for this doctype
     sensitive_fields = set()
@@ -432,7 +448,7 @@ def filter_sensitive_fields(doc_dict: Dict[str, Any], doctype: str, user_role: s
     # Filter out sensitive fields
     for field in sensitive_fields:
         if field in filtered_doc:
-            filtered_doc[field] = "***RESTRICTED***"
+            filtered_doc[field] = RESTRICTED_VALUE
 
     return filtered_doc
 

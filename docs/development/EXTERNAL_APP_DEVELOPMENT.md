@@ -688,6 +688,89 @@ def get_assistant_tools():
 assistant_tools = get_assistant_tools
 ```
 
+### Hiding Sensitive Fields (`assistant_sensitive_fields`)
+
+Frappe permissions decide which documents a user can reach. Use the `assistant_sensitive_fields` hook when a field should stay out of the Core tools' answers for every role, System Manager included, while people keep working with it in Desk.
+
+```python
+# In your_app/hooks.py
+
+assistant_sensitive_fields = {
+    # Fields of one DocType
+    "Employee": ["bank_ac_no", "passport_number"],
+    # Child-table rows are matched by the child DocType, not by the parent
+    "Salary Detail": ["amount"],
+    # "*" applies to every DocType
+    "*": ["tax_id"],
+}
+```
+
+Declarations from all installed apps are merged. DocType names and fieldnames are matched without regard to case. Each value must be a list (or tuple) of fieldname strings; any other shape makes every tool that reads the hook fail with an error naming `assistant_sensitive_fields`. A DocType the site does not have is ignored, so an app can declare fields of an app that may not be installed. That also means a mistyped fieldname or DocType name is not detected: the field it was meant to hide stays visible. Check each declaration by reading the field through `get_document`.
+
+**The guarantee.** The Core tools listed below do not return the stored value of a declared field, do not let a query filter or sort by it, and do not write it. It is not a guarantee that the information cannot be learned some other way; read the limits before relying on it.
+
+| Tool | Behaviour |
+|---|---|
+| `get_document`, `fetch` | The value is returned as `***RESTRICTED***`, in child-table rows too. Rows are matched by the child DocType of their table field |
+| `list_documents` | The field is left out of `fields` (also behind an alias, a function, a `tabDocType` qualifier, or a child-table or link-field path) and listed under `restricted_fields`. A `filters` or `order_by` that refers to it is refused, and so is the default ordering when the DocType's sort field is declared. A reference whose DocType cannot be told, such as a join alias, is checked against every declaration |
+| `search_doctype` | The field is neither searched nor returned |
+| `search_link` | Refused when the DocType's title, search or sort fields include the field, when `filters` refer to it, or when the DocType has any declared field and a `standard_queries` hook (a custom query can read anything) |
+| `generate_report` | Refused when the report's reference DocType has a declared field. Once any field is declared, every custom (`is_standard` "No") Query Report or Script Report is refused as well, whatever its reference DocType. An allow-listed report runs (see below) |
+| `create_document`, `update_document` | Refused, naming the field, when the payload sets it at the top level or in a child-table row. `update_document` also refuses to replace the rows of a child table, or to delete a row, when the rows affected hold a value in a declared field; edit such rows by `name`. A row passed by `name` cannot carry `parent`, `parentfield`, `parenttype` or `doctype` when its child DocType has a declared field, because those would move the row. Nothing is saved. With or without a declaration, both tools refuse a key, at the top level or in a child-table row, that is not a field and names an attribute of the document object instead: `flags`, `meta`, `__dict__`, a method name, or anything else starting with an underscore (except `_delete`, `__newname` and Frappe's optional columns `_user_tags`, `_assign`, `_liked_by` and `_seen`). A top-level `doctype` key is refused when it names another DocType than the tool's `doctype` argument, and ignored when it names the same one |
+| `delete_document` | Refused for a child-table row that holds a value in a declared field, with `force` too. A row whose declared fields are empty is deleted as before |
+| `update_document`, `create_document`, `submit_document`, `run_workflow`, `delete_document` | When the call fails on a document that holds a value in a declared field (in a child-table row too, or set by a default on create), the error names only the exception class and says the details are withheld. The same text goes to the Error Log. A `create_document` that misses required fields still lists them under `missing_fields`, without the declared ones. On a document whose declared fields are all empty, the error is Frappe's own |
+| `report_requirements` | Does not run a report that `generate_report` refuses; it returns the columns stored on the Report instead |
+| `Version`, `Deleted Document` | Read through the tools above, the old and new values of a declared field are masked inside `data`; other changes stay readable. `data` can be selected but not filtered, sorted or used in an expression. In `list_documents`, a field that renames `ref_doctype` or `deleted_doctype`, or puts another column under that name, is left out; without the plain column, `data` is masked by every declaration |
+
+`restricted_fields` in a `list_documents` answer names the requested fields that were left out, as `DocType.fieldname`:
+
+- A field declared under `"*"` is reported under the DocType it was requested from.
+- A reference whose DocType could not be told is reported by fieldname alone.
+- `fields: ["*"]` on the listed DocType is not reported: its hidden fields come back under their own names as `***RESTRICTED***`.
+- A child-table query with a wildcard, such as `{"items": ["*"]}`, is not reported either: its rows come back with their hidden fields as `***RESTRICTED***`.
+- A `` `tabDocType`.* `` over another DocType that has declared fields is dropped whole and reported as `DocType.*`, because its columns could not be matched by name afterwards. Request the visible columns by name instead.
+
+#### Reports (`assistant_sensitive_reports_allowed`)
+
+A report builds its own columns, so it can return a declared field under any name. `generate_report` therefore refuses every report whose reference DocType has a declared field. With a `"*"` declaration that is every report.
+
+A custom Query Report or Script Report is written on the site and reads any table, whatever its reference DocType says. Once any app declares a field, all of them are refused. Without a declaration nothing changes.
+
+Allow a report by name once you have checked what it returns:
+
+```python
+# In your_app/hooks.py
+
+assistant_sensitive_reports_allowed = ["Employee Birthday", "Monthly Attendance Sheet"]
+```
+
+In an allow-listed report, a column whose fieldname matches a field declared for the reference DocType (or for `"*"`) is still returned as `***RESTRICTED***`. A renamed or computed column is not recognised, which is why the list is yours to keep.
+
+#### Limits
+
+- **Derived and copied values.** Only the declared field is hidden. A value copied into another field, such as a document name, a `full_name`, a `fetch_from` field or a parent field filled from a child row, stays visible unless that field is declared too.
+- **Standard reports on other DocTypes.** A report that ships with an app is checked by its reference DocType only. On a DocType without declared fields it runs as before, even if its query joins a DocType that has them.
+- **People who can write code or fields on the site.** Anyone who can write a Server Script, a Report or a Custom Field can read any field, for example through a script, or a field that fetches the hidden value under another name. The hook does not protect against them; keep those permissions narrow.
+- **Mandatory declared fields.** A declared field that is also mandatory and has no default makes `create_document` impossible for that DocType: the tool cannot set the field, and Frappe refuses to save without it.
+- **Deleting a document.** Deleting a whole parent document, hidden values and child rows included, is governed by the normal delete permission. Only the deletion of a single child-table row is refused.
+- **Other DocTypes that hold copies.** `Version` and `Deleted Document` are masked. Other records can carry a value in free text and are not: `Email Queue`, `Notification Log` (its email content can quote a value), `Assistant Audit Log` (it stores tool arguments and results as returned), `Communication`, `Error Log` (a traceback can quote a value), `Comment`, `Activity Log`, files such as Prepared Report results and other attachments, and any DocType of your own that stores a snapshot. Keep these out of the assistant's reach with role permissions.
+- **Error messages.** A failed write on a document that holds a hidden value returns a fixed error: the exception class and a note that the details are withheld. It is the same whatever the payload holds and whatever the document stores, because masking only the hidden value inside the error would let a caller pad the payload with guesses and see which one comes back masked. The cost is that the generic write tools do not explain a failed save on such documents: the caller learns that a validation failed, not which field or why. Read the reason in the Desk form. An empty or zero declared field does not count as a hidden value.
+- **Errors about a linked document.** Only the document being written is checked. When it holds no hidden value, an error raised while saving it is returned as raised, and can quote a hidden value of a linked document B, for example when A's validation reads B.
+- **Inference.** A tool can still reveal something about a hidden value without returning it. A workflow transition whose condition reads a hidden field tells the caller whether the condition held, a validation that depends on it succeeds or fails, and `update_document` refusing to replace child rows tells that a row holds a hidden value. The withheld error leaves three things readable. The exception class names which validation failed. A caller can add a value to the payload that is certain to fail a later validation, and so learn from the class whether the earlier ones passed; the document is not saved, so probing this way costs nothing. And whether the error is Frappe's own or withheld tells whether any declared field of the document or of its rows is non-empty.
+- **Data Science and Visualization plugins.** Every tool of the Data Science plugin (`run_python_code`, `run_database_query`, `analyze_business_data`, `extract_file_content`) and of the Visualization plugin (`create_dashboard`, `create_dashboard_chart`, `list_user_dashboards`) reads data its own way and does not apply the hook. Both plugins must be disabled on a site that relies on it.
+- **Tools of other apps.** Tools registered through `assistant_tools` must apply the hook themselves: `filter_sensitive_fields` from `frappe_assistant_core.core.security_config` for a document (it returns a copy for every role and leaves the dictionary it was given unchanged), the helpers in `frappe_assistant_core.core.sensitive_fields` for write payloads and the error of a failed write (`get_withheld_error`), and `SensitiveFieldReferences` from `frappe_assistant_core.core.sensitive_field_references` for the `fields`, `filters` and `order_by` of a list query.
+
+```python
+from frappe_assistant_core.core.sensitive_field_references import SensitiveFieldReferences
+
+references = SensitiveFieldReferences(doctype)
+if references.has_sensitive_fields():
+    refused = references.get_filter_references(filters) + references.get_order_by_references(order_by)
+    if refused:
+        return {"success": False, "error": f"Cannot filter or sort by: {', '.join(refused)}"}
+    fields, restricted_fields = references.remove_sensitive_fields(fields)
+```
+
 ## Best Practices
 
 ### 1. Tool Design

@@ -23,8 +23,10 @@ from typing import Any, Dict
 
 import frappe
 from frappe import _
+from frappe.model.workflow import WorkflowPermissionError, WorkflowTransitionError
 
 from frappe_assistant_core.core.base_tool import BaseTool
+from frappe_assistant_core.core.sensitive_fields import get_withheld_error, holds_hook_sensitive_value
 
 
 class RunWorkflow(BaseTool):
@@ -82,6 +84,9 @@ class RunWorkflow(BaseTool):
 
     def execute(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Execute workflow action using Frappe's workflow system"""
+        doc = None
+        held_hidden_value = False
+
         try:
             doctype = arguments.get("doctype")
             name = arguments.get("name")
@@ -94,6 +99,7 @@ class RunWorkflow(BaseTool):
 
             # Get the document
             doc = frappe.get_doc(doctype, name)
+            held_hidden_value = holds_hook_sensitive_value(doc)
             original_state = getattr(doc, "workflow_state", None)
 
             # Get workflow name if not provided
@@ -170,7 +176,9 @@ class RunWorkflow(BaseTool):
                 ],
             }
 
-        except frappe.exceptions.WorkflowTransitionError as e:
+        except WorkflowTransitionError as e:
+            error_message = get_withheld_error(doc, e, held_hidden_value) or str(e)
+
             # Get helpful information for workflow errors
             try:
                 doc = frappe.get_doc(doctype, name)
@@ -178,31 +186,33 @@ class RunWorkflow(BaseTool):
 
                 return {
                     "success": False,
-                    "error": str(e),
+                    "error": error_message,
                     "error_type": "WorkflowTransitionError",
                     "current_state": getattr(doc, "workflow_state", None),
                     "available_actions": [t.get("action") for t in available_transitions],
                     "help": "Check available actions and try again with a valid action",
                 }
             except Exception:
-                return {"success": False, "error": str(e), "error_type": "WorkflowTransitionError"}
+                return {"success": False, "error": error_message, "error_type": "WorkflowTransitionError"}
 
-        except frappe.exceptions.WorkflowPermissionError as e:
+        except WorkflowPermissionError as e:
             return {
                 "success": False,
-                "error": str(e),
+                "error": get_withheld_error(doc, e, held_hidden_value) or str(e),
                 "error_type": "WorkflowPermissionError",
                 "help": "You don't have permission to execute this workflow action",
             }
 
         except Exception as e:
+            error_message = get_withheld_error(doc, e, held_hidden_value) or str(e)
             frappe.log_error(
-                title=_("Workflow Execution Error"), message=f"Error executing workflow action: {str(e)}"
+                title=_("Workflow Execution Error"),
+                message=f"Error executing workflow action: {error_message}",
             )
 
             return {
                 "success": False,
-                "error": f"Workflow execution failed: {str(e)}",
+                "error": f"Workflow execution failed: {error_message}",
                 "error_type": "ExecutionError",
             }
 
@@ -229,7 +239,7 @@ class RunWorkflow(BaseTool):
             return enhanced_transitions
 
         except Exception as e:
-            frappe.log_error(f"Error getting workflow transitions: {e}")
+            frappe.log_error(f"Error getting workflow transitions: {get_withheld_error(doc, e) or e}")
             return []
 
     def _get_workflow_info(self, doc, workflow_name):
@@ -258,7 +268,7 @@ class RunWorkflow(BaseTool):
             }
 
         except Exception as e:
-            frappe.log_error(f"Error getting workflow info: {e}")
+            frappe.log_error(f"Error getting workflow info: {get_withheld_error(doc, e) or e}")
             return {"workflow_name": workflow_name}
 
 

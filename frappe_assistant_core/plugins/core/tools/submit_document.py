@@ -65,6 +65,10 @@ class DocumentSubmit(BaseTool):
 
         # Import security validation
         from frappe_assistant_core.core.security_config import validate_document_access
+        from frappe_assistant_core.core.sensitive_fields import (
+            get_withheld_error,
+            holds_hook_sensitive_value,
+        )
 
         # Validate document access with comprehensive permission checking
         validation_result = validate_document_access(
@@ -75,6 +79,8 @@ class DocumentSubmit(BaseTool):
             return validation_result
 
         user_role = validation_result["role"]
+        doc = None
+        held_hidden_value = False
 
         try:
             # Check if document exists
@@ -84,6 +90,7 @@ class DocumentSubmit(BaseTool):
 
             # Get document
             doc = frappe.get_doc(doctype, name)
+            held_hidden_value = holds_hook_sensitive_value(doc)
 
             # Check document state
             current_docstatus = getattr(doc, "docstatus", 0)
@@ -154,13 +161,15 @@ class DocumentSubmit(BaseTool):
             return result
 
         except Exception as e:
+            error_message = get_withheld_error(doc, e, held_hidden_value) or str(e)
             frappe.log_error(
-                title=_("Document Submit Error"), message=f"Error submitting {doctype} '{name}': {str(e)}"
+                title=_("Document Submit Error"),
+                message=f"Error submitting {doctype} '{name}': {error_message}",
             )
 
             result = {
                 "success": False,
-                "error": str(e),
+                "error": error_message,
                 "doctype": doctype,
                 "name": name,
                 "suggestion": "Check if the document has all required fields filled and passes validation.",

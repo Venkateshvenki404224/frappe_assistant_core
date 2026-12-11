@@ -25,6 +25,7 @@ import frappe
 from frappe import _
 
 from frappe_assistant_core.core.base_tool import BaseTool
+from frappe_assistant_core.core.sensitive_field_references import SensitiveFieldReferences
 
 
 class DocumentList(BaseTool):
@@ -114,6 +115,30 @@ class DocumentList(BaseTool):
             filters["name"] = current_user
 
         try:
+            # Fields an app declared in the assistant_sensitive_fields hook are hidden for every role
+            sensitive_references = SensitiveFieldReferences(doctype)
+            removed_fields = []
+            if sensitive_references.has_sensitive_fields():
+                refused_references = list(
+                    dict.fromkeys(
+                        sensitive_references.get_filter_references(filters)
+                        + sensitive_references.get_order_by_references(order_by)
+                    )
+                )
+                if refused_references:
+                    return {
+                        "success": False,
+                        "error": (
+                            f"Cannot filter or sort by fields hidden from the assistant: "
+                            f"{', '.join(refused_references)}. Remove them from filters and order_by."
+                        ),
+                        "doctype": doctype,
+                    }
+
+                allowed_fields, removed_fields = sensitive_references.remove_sensitive_fields(fields)
+                if removed_fields:
+                    fields = allowed_fields or ["name"]  # Always allow name field
+
             # Filter sensitive fields from requested fields for Assistant Users
             from frappe_assistant_core.core.security_config import ADMIN_ONLY_FIELDS, SENSITIVE_FIELDS
 
@@ -147,7 +172,9 @@ class DocumentList(BaseTool):
             # Filter sensitive fields from document data
             filtered_documents = []
             for doc in documents:
-                filtered_doc = filter_sensitive_fields(doc, doctype, user_role)
+                filtered_doc = filter_sensitive_fields(
+                    doc, doctype, user_role, sensitive_references.declared_sensitive_fields
+                )
                 filtered_documents.append(filtered_doc)
 
             # Get total count for pagination info
@@ -163,6 +190,12 @@ class DocumentList(BaseTool):
                 "filters_applied": filters,
                 "message": f"Found {len(filtered_documents)} {doctype} records",
             }
+
+            if removed_fields:
+                result["restricted_fields"] = removed_fields
+                result["message"] += (
+                    f". Fields hidden from the assistant were left out: {', '.join(removed_fields)}"
+                )
 
             # Log successful access
             return result

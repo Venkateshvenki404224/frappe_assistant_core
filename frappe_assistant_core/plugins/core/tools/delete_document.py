@@ -25,6 +25,7 @@ import frappe
 from frappe import _
 
 from frappe_assistant_core.core.base_tool import BaseTool
+from frappe_assistant_core.core.sensitive_fields import get_withheld_error, holds_hook_sensitive_value
 
 
 class DocumentDelete(BaseTool):
@@ -73,6 +74,9 @@ class DocumentDelete(BaseTool):
         if not frappe.has_permission(doctype, "delete"):
             return {"success": False, "error": f"Insufficient permissions to delete {doctype} document"}
 
+        doc = None
+        held_hidden_value = False
+
         try:
             # Check if document exists
             if not frappe.db.exists(doctype, name):
@@ -97,6 +101,21 @@ class DocumentDelete(BaseTool):
                 return {
                     "success": False,
                     "error": f"Failed to access {doctype} '{name}': {str(get_error) or 'Unknown error accessing document'}",
+                    "doctype": doctype,
+                    "name": name,
+                }
+
+            # Read before the delete, whose error may quote a value the document no longer holds
+            held_hidden_value = holds_hook_sensitive_value(doc)
+
+            # Deleting a child-table row on its own destroys a value the caller was never shown
+            if doc.meta.istable and held_hidden_value:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Cannot delete {doctype} '{name}': the row holds values hidden from the "
+                        f"assistant, which would be lost. Nothing was deleted."
+                    ),
                     "doctype": doctype,
                     "name": name,
                 }
@@ -128,13 +147,20 @@ class DocumentDelete(BaseTool):
             except frappe.PermissionError as perm_error:
                 return {
                     "success": False,
-                    "error": f"Insufficient permissions to delete {doctype} '{name}': {str(perm_error) or 'Permission denied'}",
+                    "error": (
+                        f"Insufficient permissions to delete {doctype} '{name}': "
+                        f"{get_withheld_error(doc, perm_error, held_hidden_value) or str(perm_error) or 'Permission denied'}"
+                    ),
                     "doctype": doctype,
                     "name": name,
                     "permission_error": True,
                 }
             except Exception as delete_error:
-                error_msg = str(delete_error) or f"Unknown error occurred while deleting {doctype} '{name}'"
+                error_msg = (
+                    get_withheld_error(doc, delete_error, held_hidden_value)
+                    or str(delete_error)
+                    or f"Unknown error occurred while deleting {doctype} '{name}'"
+                )
                 return {
                     "success": False,
                     "error": error_msg,
@@ -145,7 +171,9 @@ class DocumentDelete(BaseTool):
 
         except Exception as e:
             error_msg = (
-                str(e) or f"Unexpected error occurred while processing delete request for {doctype} '{name}'"
+                get_withheld_error(doc, e, held_hidden_value)
+                or str(e)
+                or f"Unexpected error occurred while processing delete request for {doctype} '{name}'"
             )
 
             frappe.log_error(
